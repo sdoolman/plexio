@@ -270,7 +270,7 @@ async def get_manifest(
                 StremioCatalogManifest(
                     id=section.key,
                     type=PLEX_TO_STREMIO_MEDIA_TYPE[section.type],
-                    name=f'{section.title} | {configuration.server_name}',
+                    name=f'{configuration.server_name} | {section.title}',
                     extra=[
                         {'name': 'skip', 'isRequired': False},
                         {'name': 'search', 'isRequired': False},
@@ -382,6 +382,17 @@ async def get_catalog(
         )
         metas = [item.to_stremio_meta_review(configuration) for item in media]
     else:
+        configured_section = next(
+            (
+                s
+                for s in configuration.sections
+                if str(s.key) == str(catalog_id)
+                and PLEX_TO_STREMIO_MEDIA_TYPE.get(s.type) == stremio_type
+            ),
+            None,
+        )
+        if configured_section is None:
+            return StremioCatalog(metas=[])
         media = await get_section_media(
             client=http,
             url=configuration.discovery_url,
