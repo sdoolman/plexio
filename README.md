@@ -6,6 +6,13 @@ Plex. This repository is the actively maintained fork of
 
 Plexio is independent and is not affiliated with Plex or Stremio.
 
+## Fork customizations
+
+This fork tracks [`natedogg058/plexio`](https://github.com/natedogg058/plexio) `main` with two small adjustments in [`plexio/routers/addon.py`](plexio/routers/addon.py):
+
+- **Server-first catalog naming:** Library catalogs are named `{server_name} | {section.title}` so multiple Plex servers group cleanly in Stremio.
+- **Configured section guard:** `get_catalog` checks that the requested `catalog_id` and `stremio_type` belong to `configuration.sections` and returns an empty catalog otherwise.
+
 ## Highlights
 
 - Configurable Direct Play and optional Plex transcoding streams.

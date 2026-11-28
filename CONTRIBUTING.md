@@ -1,5 +1,8 @@
 # Contributing
 
+This repository is a personal fork tracking [`natedogg058/plexio`](https://github.com/natedogg058/plexio) `main`.
+General bug fixes and upstream features should be submitted to `natedogg058/plexio`; fork-specific changes target `main` here.
+
 Bug fixes and focused features are welcome. Open an issue first for changes that
 alter the addon protocol, configuration format, or playback behavior.
 
