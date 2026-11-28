@@ -144,3 +144,18 @@ class StremioCatalog(StremioBase):
 
 class StremioStreamsResponse(StremioBase):
     streams: list[StremioStream] = Field(default_factory=list)
+
+
+class StremioSubtitle(StremioBase):
+    model_config = ConfigDict(alias_generator=to_camel)
+
+    id: str
+    lang: str
+    url: str
+    movie_release_name: str | None = None
+    subtitle_file_name: str | None = None
+    m: str | None = None
+
+
+class StremioSubtitlesResponse(StremioBase):
+    subtitles: list[StremioSubtitle] = Field(default_factory=list)

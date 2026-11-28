@@ -1,9 +1,11 @@
 import logging
+import os
 from itertools import chain
 from time import perf_counter
 from typing import Annotated
+from urllib.parse import unquote
 
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from redis.asyncio.client import Redis
 from yarl import URL
@@ -25,6 +27,8 @@ from plexio.models.stremio import (
     StremioMediaType,
     StremioMetaResponse,
     StremioStreamsResponse,
+    StremioSubtitle,
+    StremioSubtitlesResponse,
 )
 from plexio.models.utils import (
     is_rating_key_plexio_id,
@@ -304,6 +308,7 @@ async def get_manifest(
         resources=[
             'stream',
             'catalog',
+            'subtitles',
             {
                 'name': 'meta',
                 'types': ['movie', 'series'],
@@ -731,3 +736,191 @@ async def get_keepalive(
         identifier=session_id or installation_id or 'plexio',
         method=request.method,
     )
+
+
+TEXT_SUBTITLE_CODECS = frozenset({
+    'srt',
+    'subrip',
+    'ass',
+    'ssa',
+    'mov_text',
+    'webvtt',
+    'vtt',
+    'tx3g',
+})
+
+
+def _parse_extra_params(extra: str) -> dict[str, str]:
+    extras: dict[str, str] = {}
+    for value in extra.split('&'):
+        key, separator, item = value.partition('=')
+        if separator:
+            extras[key] = unquote(item)
+    return extras
+
+
+def _subtitle_lang(stream: dict) -> str:
+    code = (
+        stream.get('languageCode')
+        or stream.get('languageTag')
+        or stream.get('language')
+        or 'und'
+    )
+    return str(code).strip().lower() or 'und'
+
+
+def _extract_part_subtitles(
+    media_items: list[PlexMediaMeta],
+    download_prefix: str,
+    requested_filename: str | None,
+) -> list[StremioSubtitle]:
+    requested_stem = (
+        os.path.splitext(os.path.basename(requested_filename))[0].casefold()
+        if requested_filename
+        else None
+    )
+    requested_base = (
+        os.path.basename(requested_filename).casefold()
+        if requested_filename
+        else None
+    )
+
+    matched: list[StremioSubtitle] = []
+    unmatched: list[StremioSubtitle] = []
+    seen_ids: set[str] = set()
+
+    for meta in media_items:
+        for media_entry in meta.media:
+            for part in media_entry.get('Part', []):
+                part_file = part.get('file') or ''
+                part_basename = os.path.basename(part_file)
+                release_name = os.path.splitext(part_basename)[0] if part_basename else None
+                is_exact_match = bool(
+                    requested_base
+                    and part_basename
+                    and (
+                        part_basename.casefold() == requested_base
+                        or (release_name and release_name.casefold() == requested_stem)
+                    )
+                )
+
+                for stream in part.get('Stream', []):
+                    if stream.get('streamType') != 3:
+                        continue
+                    codec = str(stream.get('codec') or '').strip().casefold()
+                    if codec not in TEXT_SUBTITLE_CODECS:
+                        continue
+                    if not stream.get('key'):
+                        continue
+
+                    stream_id = str(stream.get('id') or '').strip()
+                    if not stream_id.isdigit() or stream_id in seen_ids:
+                        continue
+                    seen_ids.add(stream_id)
+
+                    lang = _subtitle_lang(stream)
+                    subtitle_filename = (
+                        f'{release_name}.{lang}.srt' if release_name else f'{stream_id}.{lang}.srt'
+                    )
+                    entry = StremioSubtitle(
+                        id=f'plex-{stream_id}',
+                        lang=lang,
+                        url=f'{download_prefix}/{stream_id}.srt',
+                        movie_release_name=release_name,
+                        subtitle_file_name=subtitle_filename,
+                        m='h' if is_exact_match else None,
+                    )
+                    if is_exact_match:
+                        matched.append(entry)
+                    else:
+                        unmatched.append(entry)
+
+    return matched + unmatched
+
+
+@router.get('/{session_id}/subtitles/download/{stream_id}.srt')
+@router.get('/{installation_id}/{base64_cfg}/subtitles/download/{stream_id}.srt')
+async def download_subtitle(
+    http: Annotated[ClientSession, Depends(get_http_client)],
+    configuration: Annotated[AddonConfiguration, Depends(get_addon_configuration)],
+    stream_id: str,
+) -> Response:
+    if configuration is None or not stream_id.isdigit():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    upstream_url = (
+        configuration.streaming_url
+        / f'library/streams/{stream_id}.srt'
+        % {'encoding': 'utf-8', 'X-Plex-Token': configuration.access_token}
+    )
+    try:
+        async with http.get(str(upstream_url)) as upstream:
+            if upstream.status != status.HTTP_200_OK:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND
+                    if upstream.status in (404, 501)
+                    else status.HTTP_502_BAD_GATEWAY,
+                )
+            body = await upstream.read()
+    except ClientError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY) from exc
+
+    return Response(
+        content=body,
+        media_type='application/x-subrip; charset=utf-8',
+        headers={
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'public, max-age=86400',
+        },
+    )
+
+
+@router.get(
+    '/{session_id}/subtitles/{stremio_type}/{media_id}.json',
+    response_model_exclude_none=True,
+)
+@router.get(
+    '/{session_id}/subtitles/{stremio_type}/{media_id}/{extra:path}.json',
+    response_model_exclude_none=True,
+)
+@router.get(
+    '/{installation_id}/{base64_cfg}/subtitles/{stremio_type}/{media_id}.json',
+    response_model_exclude_none=True,
+)
+@router.get(
+    '/{installation_id}/{base64_cfg}/subtitles/{stremio_type}/{media_id}/{extra:path}.json',
+    response_model_exclude_none=True,
+)
+async def get_subtitles(
+    request: Request,
+    http: Annotated[ClientSession, Depends(get_http_client)],
+    cache: Annotated[Redis, Depends(get_cache)],
+    configuration: Annotated[AddonConfiguration, Depends(get_addon_configuration)],
+    stremio_type: StremioMediaType,
+    media_id: str,
+    extra: str = '',
+) -> StremioSubtitlesResponse:
+    if configuration is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    extras = _parse_extra_params(extra) if extra else {}
+    namespace = configuration_cache_namespace(configuration)
+    media = await _resolve_stream_media(
+        http=http,
+        cache=cache,
+        configuration=configuration,
+        namespace=namespace,
+        stremio_type=stremio_type,
+        media_id=media_id,
+    )
+    if not media:
+        return StremioSubtitlesResponse(subtitles=[])
+
+    config_path = request.url.path.split('/subtitles/')[0]
+    download_prefix = f'{_public_base_url(request)}{config_path}/subtitles/download'
+    subtitles = _extract_part_subtitles(
+        media_items=media,
+        download_prefix=download_prefix,
+        requested_filename=extras.get('filename'),
+    )
+    return StremioSubtitlesResponse(subtitles=subtitles)
